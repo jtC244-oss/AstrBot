@@ -39,6 +39,10 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
+        # macOS runners are currently unavailable on this fork, so the
+        # macOS leg only runs on manual workflow_dispatch triggers.
+        exclude:
+          - os: ${{ github.event_name != 'workflow_dispatch' && 'macos-latest' || 'none' }}
     runs-on: ${{ matrix.os }}
 
     steps:
