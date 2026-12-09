@@ -11,3 +11,12 @@ updates:
           - "*"  # Group all Actions updates into a single larger pull request
     schedule:
       interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    groups:
+      pip:
+        patterns:
+          - "*"  # Group all Python dependency updates into a single larger pull request
+    open-pull-requests-limit: 5
+    schedule:
+      interval: weekly
