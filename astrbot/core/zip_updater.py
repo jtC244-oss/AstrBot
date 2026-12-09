@@ -1,11 +1,16 @@
 import asyncio
 import inspect
+import ipaddress
 import os
 import re
 import shutil
+import socket
 import time
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import certifi
 import httpx
@@ -16,6 +21,171 @@ from astrbot.core.utils.io import ensure_dir, on_error
 from astrbot.core.utils.version_comparator import VersionComparator
 
 __all__ = ["ReleaseInfo"]
+
+# Only plain HTTP(S) downloads are allowed. Every other scheme (file://,
+# gopher://, dict://, ...) is rejected before a request is issued.
+ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+# Syntax guard applied to every outbound URL before it is requested. It keeps
+# the URL on a shape that can be reasoned about: an http(s) scheme, a plain
+# host without userinfo (a domain name or a bracketed IPv6 literal), an
+# optional port and an optional path, query or fragment.
+SAFE_URL_PATTERN = re.compile(
+    r"https?://"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"|\[[0-9A-Fa-f:.]+\])"
+    r"(?::[0-9]{1,5})?"
+    r"(?:[/?#][^\s]*)?",
+    re.IGNORECASE,
+)
+
+# Address ranges that an update download must never reach.
+BLOCKED_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+# HTTP status codes that carry a redirect to another location.
+REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+
+# Maximum number of redirects that are followed for a single request.
+MAX_REDIRECTS = 5
+
+
+class UnsafeUpdateURLError(Exception):
+    """Raised when an update URL points at a scheme or address that is not allowed.
+
+    The update is aborted instead of being skipped silently, so that the
+    operator can see why the download was refused.
+    """
+
+
+def _resolve_host_addresses(host: str, port: int) -> list[str]:
+    """Resolve a hostname into the IP addresses it points at.
+
+    Args:
+        host: Hostname to resolve.
+        port: Port used for the lookup so the resolver returns addresses that
+            are usable for the requested protocol.
+
+    Returns:
+        The textual IP addresses the host resolves to.
+
+    Raises:
+        OSError: If the host cannot be resolved.
+    """
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [info[4][0] for info in infos]
+
+
+def _is_blocked_address(address: str) -> bool:
+    """Check whether an IP address must not be contacted.
+
+    Args:
+        address: Textual IPv4 or IPv6 address.
+
+    Returns:
+        True when the address is private, loopback, link-local, reserved,
+        unspecified or multicast.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        # An address that cannot be parsed cannot be reasoned about either,
+        # so it is treated as blocked.
+        return True
+    if any(ip in network for network in BLOCKED_NETWORKS):
+        return True
+    return (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_unspecified
+        or ip.is_multicast
+    )
+
+
+async def _ensure_public_endpoint(url: str) -> None:
+    """Ensure that a URL points at a public HTTP(S) endpoint.
+
+    The scheme, the absence of userinfo and every address the host resolves
+    to are checked, so that a hostile update source cannot reach services
+    that are only reachable from the host running AstrBot.
+
+    Args:
+        url: Absolute URL that is about to be requested.
+
+    Raises:
+        UnsafeUpdateURLError: If the URL is malformed or targets a blocked
+            address.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        logger.error(f"Refusing to request {url!r}: {exc}")
+        raise UnsafeUpdateURLError(f"Malformed URL {url!r}.") from exc
+
+    scheme = parts.scheme.lower()
+    if scheme not in ALLOWED_URL_SCHEMES:
+        logger.error(
+            f"Refusing to request {url!r}: unsupported URL scheme {scheme!r}.",
+        )
+        raise UnsafeUpdateURLError(f"Unsupported URL scheme {scheme!r} in {url!r}.")
+
+    if parts.username or parts.password or "@" in parts.netloc:
+        logger.error(
+            f"Refusing to request {url!r}: URLs with userinfo are not allowed.",
+        )
+        raise UnsafeUpdateURLError(f"URL {url!r} must not contain userinfo.")
+
+    host = parts.hostname
+    if not host:
+        logger.error(f"Refusing to request {url!r}: the URL has no host.")
+        raise UnsafeUpdateURLError(f"URL {url!r} does not contain a host.")
+
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        logger.error(f"Refusing to request {url!r}: {exc}")
+        raise UnsafeUpdateURLError(f"URL {url!r} has no valid port.") from exc
+
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+
+    if literal is not None:
+        addresses = [str(literal)]
+    else:
+        try:
+            addresses = await asyncio.to_thread(_resolve_host_addresses, host, port)
+        except OSError as exc:
+            logger.error(
+                f"Refusing to request {url!r}: cannot resolve host {host!r}: {exc}",
+            )
+            raise UnsafeUpdateURLError(f"Cannot resolve host {host!r}.") from exc
+        if not addresses:
+            logger.error(
+                f"Refusing to request {url!r}: host {host!r} resolved to no address.",
+            )
+            raise UnsafeUpdateURLError(f"Host {host!r} resolved to no address.")
+
+    for address in addresses:
+        if _is_blocked_address(address):
+            logger.error(
+                f"Refusing to request {url!r}: {address} is not a public address.",
+            )
+            raise UnsafeUpdateURLError(
+                f"Refusing to connect to non-public address {address} of host "
+                f"{host!r}.",
+            )
 
 
 class ReleaseInfo:
@@ -64,11 +234,62 @@ class _RepoZipUpdater:
 
     def _create_httpx_client(self, timeout: float = 30.0) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=timeout,
             trust_env=True,
             verify=self._httpx_verify,
         )
+
+    @asynccontextmanager
+    async def _validated_response(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+    ) -> AsyncIterator[tuple[str, httpx.Response]]:
+        """Yield the response of a validated HTTP(S) request.
+
+        Redirects are followed manually so that every hop is validated before
+        it is requested. The URL is checked twice: the pattern guard keeps the
+        request on a sane syntax, and the resolved addresses are checked so
+        that a host pointing at the local network is refused.
+
+        Args:
+            client: HTTPX client created without automatic redirect handling.
+            url: Absolute HTTP(S) URL to request.
+
+        Yields:
+            The URL that produced the response and the open response itself.
+
+        Raises:
+            UnsafeUpdateURLError: If a URL of the redirect chain is not a
+                public HTTP(S) endpoint, or the chain is too long.
+        """
+        current_url = url
+        for redirect_count in range(MAX_REDIRECTS + 1):
+            if not SAFE_URL_PATTERN.fullmatch(current_url):
+                logger.error(
+                    f"Refusing to request an unsupported URL: {current_url}",
+                )
+                raise UnsafeUpdateURLError(f"Unsupported update URL: {current_url}")
+            await _ensure_public_endpoint(current_url)
+
+            async with client.stream("GET", current_url) as response:
+                if response.status_code not in REDIRECT_STATUS_CODES:
+                    yield current_url, response
+                    return
+
+                location = response.headers.get("location", "")
+                if not location:
+                    raise UnsafeUpdateURLError(
+                        f"Redirect from {current_url} does not provide a location.",
+                    )
+                if redirect_count >= MAX_REDIRECTS:
+                    raise UnsafeUpdateURLError(
+                        f"Too many redirects while requesting {url}.",
+                    )
+                current_url = urljoin(current_url, location)
+
+        raise UnsafeUpdateURLError(f"Too many redirects while requesting {url}.")
 
     @staticmethod
     def _truncate_response_body(body: str, max_len: int = 1000) -> str:
@@ -83,6 +304,22 @@ class _RepoZipUpdater:
         timeout: float = 1800.0,
         progress_callback=None,
     ) -> None:
+        """Download a remote archive into ``path``.
+
+        The URL is validated before the request is issued, and every redirect
+        hop is validated again, so that a hostile update source cannot make
+        AstrBot talk to services that are only reachable from the host.
+
+        Args:
+            url: Absolute HTTP(S) URL of the archive.
+            path: Destination path of the downloaded file.
+            timeout: Per-request timeout in seconds.
+            progress_callback: Optional observer that receives progress
+                payloads.
+
+        Raises:
+            UnsafeUpdateURLError: If the URL is not a public HTTP(S) endpoint.
+        """
         target_path = Path(path)
         ensure_dir(target_path.parent)
 
@@ -95,7 +332,10 @@ class _RepoZipUpdater:
 
         try:
             async with self._create_httpx_client(timeout=timeout) as client:
-                async with client.stream("GET", url) as response:
+                async with self._validated_response(client, url) as (
+                    current_url,
+                    response,
+                ):
                     response.raise_for_status()
                     headers = getattr(response, "headers", {})
                     total_size = int(headers.get("content-length", 0))
@@ -103,7 +343,7 @@ class _RepoZipUpdater:
                     start_time = time.time()
                     await _emit_progress(
                         {
-                            "url": url,
+                            "url": current_url,
                             "downloaded": 0,
                             "total": total_size,
                             "percent": 0,
@@ -117,7 +357,7 @@ class _RepoZipUpdater:
                             elapsed_time = max(time.time() - start_time, 1)
                             await _emit_progress(
                                 {
-                                    "url": url,
+                                    "url": current_url,
                                     "downloaded": downloaded_size,
                                     "total": total_size,
                                     "percent": downloaded_size / total_size
@@ -128,7 +368,7 @@ class _RepoZipUpdater:
                             )
                     await _emit_progress(
                         {
-                            "url": url,
+                            "url": current_url,
                             "downloaded": downloaded_size,
                             "total": total_size,
                             "percent": 1,
@@ -155,9 +395,10 @@ class _RepoZipUpdater:
         """
         try:
             async with self._create_httpx_client() as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                result = response.json()
+                async with self._validated_response(client, url) as (_, response):
+                    response.raise_for_status()
+                    await response.aread()
+                    result = response.json()
             if not result:
                 return []
             ret = []
@@ -180,6 +421,10 @@ class _RepoZipUpdater:
                     f"{e.response.status_code}; response: {response_body}",
                 )
             raise Exception("Failed to parse release information.") from e
+        except UnsafeUpdateURLError:
+            # The URL was refused, so report the reason instead of hiding it
+            # behind a generic parsing failure.
+            raise
         except Exception as e:
             logger.error(f"An error occurred while parsing release information: {e}")
             raise Exception("Failed to parse release information.") from e
