@@ -16,7 +16,11 @@ import certifi
 import psutil
 from PIL import Image
 
-from .astrbot_path import get_astrbot_temp_path
+from .astrbot_path import (
+    get_astrbot_data_path,
+    get_astrbot_system_tmp_path,
+    get_astrbot_temp_path,
+)
 
 logger = logging.getLogger("astrbot")
 
@@ -39,24 +43,70 @@ def _safe_url_for_log(url: str) -> str:
     return f"URL len={len(url)}"
 
 
+def _resolve_removal_path(path: str) -> str:
+    """Resolve a path and refuse anything outside the allowed removal roots.
+
+    The allowed roots are the AstrBot data directory and the shared AstrBot
+    temporary directory (see ``astrbot.core.utils.astrbot_path``).
+
+    Args:
+        path: Path to resolve. May be relative, absolute, or contain ``..``.
+
+    Returns:
+        The resolved absolute path, guaranteed to stay inside one of the
+        allowed roots.
+
+    Raises:
+        PermissionError: If the resolved path is outside the allowed roots.
+    """
+    resolved = os.path.realpath(path)
+    for root in (get_astrbot_data_path(), get_astrbot_system_tmp_path()):
+        if resolved.startswith(root + os.sep):
+            return resolved
+    raise PermissionError(
+        f"Refusing to operate on path outside AstrBot data directories: {path!r}"
+    )
+
+
 def on_error(func, path, exc_info) -> None:
-    """A callback of the rmtree function."""
+    """A callback of the rmtree function.
+
+    Retries the failed removal with a writable-permission chmod only when
+    the failing path resolves inside the AstrBot data or shared temporary
+    directories.
+    """
     import stat
 
-    if not os.access(path, os.W_OK):
-        os.chmod(path, stat.S_IWUSR)
-        func(path)
+    resolved = _resolve_removal_path(path)
+    if not os.access(resolved, os.W_OK):
+        os.chmod(resolved, stat.S_IWUSR)
+        func(resolved)
     else:
         raise exc_info[1]
 
 
 def remove_dir(file_path: str) -> bool:
-    if not os.path.lexists(file_path):
+    """Remove a file, symlink, or directory tree.
+
+    The path is resolved and must stay inside the AstrBot data directory
+    or the shared AstrBot temporary directory.
+
+    Args:
+        file_path: Path to remove. Non-existent paths are ignored.
+
+    Returns:
+        True whether the path was removed or did not exist.
+
+    Raises:
+        PermissionError: If the resolved path is outside the allowed roots.
+    """
+    resolved = _resolve_removal_path(file_path)
+    if not os.path.lexists(resolved):
         return True
-    if os.path.isfile(file_path) or os.path.islink(file_path):
-        os.remove(file_path)
+    if os.path.isfile(resolved) or os.path.islink(resolved):
+        os.remove(resolved)
     else:
-        shutil.rmtree(file_path, onerror=on_error)
+        shutil.rmtree(resolved, onerror=on_error)
     return True
 
 
