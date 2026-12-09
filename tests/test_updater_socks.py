@@ -13,6 +13,7 @@ import certifi
 import httpx
 import pytest
 
+import astrbot.core.zip_updater as zip_updater_module
 from astrbot.core import dashboard_assets, process_restart
 from astrbot.core import updater as core_updater
 from astrbot.core.star.updater import _PluginUpdater
@@ -32,8 +33,11 @@ class _FakeJSONResponse:
 
 
 class _FakeStreamResponse:
-    def __init__(self, payload: bytes):
+    def __init__(self, payload: bytes, json_payload: object = None):
         self._payload = payload
+        self._json_payload = json_payload
+        self.status_code = 200
+        self.headers: dict[str, str] = {}
 
     async def __aenter__(self):
         return self
@@ -48,10 +52,18 @@ class _FakeStreamResponse:
         for start in range(0, len(self._payload), chunk_size):
             yield self._payload[start : start + chunk_size]
 
+    async def aread(self) -> bytes:
+        return self._payload
+
+    def json(self):
+        return self._json_payload
+
 
 class _FakeFailingStreamResponse:
     def __init__(self, error: BaseException | None = None):
         self._error = error if error is not None else RuntimeError("stream interrupted")
+        self.status_code = 200
+        self.headers: dict[str, str] = {}
 
     async def __aenter__(self):
         return self
@@ -72,6 +84,14 @@ class _FakeStatusErrorResponse:
         self._status_code = status_code
         self._body = body
         self._url = url
+        self.status_code = status_code
+        self.headers: dict[str, str] = {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        return None
 
     def raise_for_status(self) -> None:
         request = httpx.Request("GET", self._url)
@@ -85,6 +105,12 @@ class _FakeStatusErrorResponse:
             request=request,
             response=response,
         )
+
+    async def aread(self) -> bytes:
+        return self._body.encode("utf-8")
+
+    def json(self):
+        return None
 
 
 def test_process_restart_spawns_new_console_on_windows(
@@ -153,6 +179,16 @@ class _FakeAsyncClientState:
     stream_urls: list[str] = field(default_factory=list)
 
 
+@pytest.fixture(autouse=True)
+def _stub_update_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve every update host to a public address so tests stay offline."""
+    monkeypatch.setattr(
+        zip_updater_module,
+        "_resolve_host_addresses",
+        lambda host, port: ["93.184.216.34"],
+    )
+
+
 class _FakeStatusErrorAsyncClient:
     def __init__(self, response: _FakeStatusErrorResponse):
         self._response = response
@@ -164,6 +200,9 @@ class _FakeStatusErrorAsyncClient:
         return None
 
     async def get(self, url: str):
+        return self._response
+
+    def stream(self, method: str, url: str):  # noqa: ARG002
         return self._response
 
 
@@ -323,7 +362,7 @@ def _build_fake_httpx_module(state: _FakeAsyncClientState) -> SimpleNamespace:
         def stream(self, method: str, url: str):
             assert method == "GET"
             state.stream_urls.append(url)
-            return _FakeStreamResponse(state.stream_payload)
+            return _FakeStreamResponse(state.stream_payload, state.json_payload)
 
     return SimpleNamespace(
         AsyncClient=_FakeAsyncClient,
@@ -1278,11 +1317,12 @@ async def test_fetch_release_info_uses_httpx_client_with_env_proxy_support(
             "zipball_url": "https://example.com/astrbot.zip",
         }
     ]
-    assert fake_async_client_state.requested_urls == [
+    assert fake_async_client_state.requested_urls == []
+    assert fake_async_client_state.stream_urls == [
         "https://api.soulter.top/releases"
     ]
     assert fake_async_client_state.init_kwargs is not None
-    assert fake_async_client_state.init_kwargs["follow_redirects"] is True
+    assert fake_async_client_state.init_kwargs["follow_redirects"] is False
     assert fake_async_client_state.init_kwargs["timeout"] == 30.0
     assert fake_async_client_state.init_kwargs["trust_env"] is True
     assert fake_async_client_state.init_kwargs["verify"] == certifi.where()
@@ -1326,7 +1366,7 @@ async def test_download_from_repo_url_uses_head_without_metadata_lookup(
         "https://github.com/AstrBotDevs/AstrBot/archive/HEAD.zip"
     ]
     assert fake_async_client_state.init_kwargs is not None
-    assert fake_async_client_state.init_kwargs["follow_redirects"] is True
+    assert fake_async_client_state.init_kwargs["follow_redirects"] is False
     assert fake_async_client_state.init_kwargs["timeout"] == 1800.0
     assert fake_async_client_state.init_kwargs["trust_env"] is True
     assert fake_async_client_state.init_kwargs["verify"] == certifi.where()
@@ -1529,7 +1569,7 @@ def test_create_httpx_client_uses_custom_verify_setting(
     _RepoZipUpdater(verify=custom_verify)._create_httpx_client(timeout=45.0)
 
     assert fake_async_client_state.init_kwargs is not None
-    assert fake_async_client_state.init_kwargs["follow_redirects"] is True
+    assert fake_async_client_state.init_kwargs["follow_redirects"] is False
     assert fake_async_client_state.init_kwargs["timeout"] == 45.0
     assert fake_async_client_state.init_kwargs["trust_env"] is True
     assert fake_async_client_state.init_kwargs["verify"] == custom_verify
