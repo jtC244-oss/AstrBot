@@ -1370,22 +1370,21 @@ class ConfigFileService:
 
     @staticmethod
     def _plugin_root_path(name: str) -> Path:
-        storage_root_path = Path(get_astrbot_plugin_data_path()).resolve(strict=False)
-        plugin_root_path = (storage_root_path / name).resolve(strict=False)
-        try:
-            plugin_root_path.relative_to(storage_root_path)
-        except ValueError as exc:
-            raise ValueError("Invalid name parameter") from exc
-        return plugin_root_path
+        if not name or os.path.isabs(name) or "/" in name or "\\" in name:
+            raise ValueError("Invalid name parameter")
+        storage_root_path = os.path.realpath(get_astrbot_plugin_data_path())
+        plugin_root_path = os.path.realpath(os.path.join(storage_root_path, name))
+        if not plugin_root_path.startswith(storage_root_path + os.sep):
+            raise ValueError("Invalid name parameter")
+        return Path(plugin_root_path)
 
     @staticmethod
     def _safe_plugin_path(plugin_root_path: Path, rel_path: str) -> Path | None:
-        target_path = (plugin_root_path / rel_path).resolve(strict=False)
-        try:
-            target_path.relative_to(plugin_root_path)
-        except ValueError:
+        root = os.path.realpath(plugin_root_path)
+        target_path = os.path.realpath(os.path.join(root, rel_path))
+        if not target_path.startswith(root + os.sep):
             return None
-        return target_path
+        return Path(target_path)
 
 
 class BotConfigService:
