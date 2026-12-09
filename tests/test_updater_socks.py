@@ -1366,6 +1366,12 @@ async def test_plugin_updater_shallow_clones_non_github_repository(
 
     updater = _PluginUpdater()
     updater.plugin_store_path = str(tmp_path)
+    # io.remove_dir refuses paths outside the AstrBot data directory; point
+    # the data root at tmp_path so the post-clone .git cleanup can run.
+    monkeypatch.setattr(
+        "astrbot.core.utils.io.get_astrbot_data_path",
+        lambda: str(tmp_path),
+    )
     clone_args: tuple[str, ...] = ()
 
     class FakeGitProcess:

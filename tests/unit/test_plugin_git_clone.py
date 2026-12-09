@@ -87,6 +87,12 @@ async def test_clone_timeout_kills_process_tree_and_removes_partial_dir(
     monkeypatch.setattr(updater_module, "PLUGIN_GIT_CLONE_TIMEOUT_SECONDS", 0.3)
     monkeypatch.setattr(updater_module, "PLUGIN_GIT_CLONE_KILL_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(updater_module.asyncio, "create_subprocess_exec", fake_exec)
+    # io.remove_dir refuses paths outside the AstrBot data directory; point
+    # the data root at tmp_path so the partial clone is removable.
+    monkeypatch.setattr(
+        "astrbot.core.utils.io.get_astrbot_data_path",
+        lambda: str(tmp_path),
+    )
 
     updater = _PluginUpdater()
     started = time.monotonic()
