@@ -151,6 +151,9 @@ jobs:
         id: get-latest-tag
         if: github.event_name == 'workflow_dispatch'
         run: |
+          # checkout is shallow (fetch-depth: 1) and its `fetch-tag` input is not a valid
+          # checkout input name, so no tags are present; unshallow here only, on dispatch.
+          git fetch --tags --unshallow --quiet
           tag=$(git describe --tags --abbrev=0)
           echo "latest_tag=$tag" >> $GITHUB_OUTPUT
 
