@@ -396,6 +396,9 @@ def plugin_manager_pm(tmp_path, monkeypatch):
 
     plugin_dir = tmp_path / "astrbot_root" / "data" / "plugins"
     plugin_dir.mkdir(parents=True, exist_ok=True)
+    # io.remove_dir only operates inside the AstrBot data and shared temp
+    # directories, so point both roots at the isolated tmp_path.
+    monkeypatch.setenv("ASTRBOT_ROOT", str(tmp_path / "astrbot_root"))
 
     class MockContext:
         def __init__(self):
@@ -423,6 +426,10 @@ def plugin_manager_pm(tmp_path, monkeypatch):
     monkeypatch.setattr(
         star_manager_module,
         "get_astrbot_system_tmp_path",
+        lambda: str(tmp_path / "system_temp"),
+    )
+    monkeypatch.setattr(
+        "astrbot.core.utils.io.get_astrbot_system_tmp_path",
         lambda: str(tmp_path / "system_temp"),
     )
 
