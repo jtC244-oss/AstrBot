@@ -75,7 +75,12 @@
     "tabs": {
       "model": "モデル",
       "persona": "ペルソナ",
-      "capabilities": "機能",
+      "computerUse": "コンピューター操作",
+      "webSearch": "ウェブ検索",
+      "subagents": "サブエージェント",
+      "proactivity": "プロアクティブ",
+      "knowledgeBase": "ナレッジベース",
+      "context": "コンテキスト",
       "advanced": "詳細設定"
     },
     "groups": {
